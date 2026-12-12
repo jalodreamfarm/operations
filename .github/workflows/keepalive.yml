@@ -1,0 +1,90 @@
+name: Supabase keep-alive
+
+on:
+  schedule:
+    # Daily at 05:47 UTC. Free Supabase projects pause after ~7 days of inactivity.
+    - cron: "47 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: operations-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Ensure PostgreSQL client is available
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client
+          fi
+          psql --version
+
+      - name: Query the database
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SUPABASE_DB_URL:-}" ]]; then
+            echo "::error::SUPABASE_DB_URL secret is not set."
+            exit 1
+          fi
+
+          for attempt in 1 2 3; do
+            echo "Keep-alive attempt ${attempt}/3..."
+            if psql "$SUPABASE_DB_URL" \
+              --set ON_ERROR_STOP=1 \
+              --tuples-only \
+              --no-align \
+              --command "select count(*) from public.flock_sections;" >/tmp/keepalive.out 2>/tmp/keepalive.err; then
+              echo "Database responded successfully: $(cat /tmp/keepalive.out) flock section(s)."
+              exit 0
+            fi
+            echo "Attempt ${attempt} failed:"
+            sed -n '1,20p' /tmp/keepalive.err
+            sleep 20
+          done
+
+          echo "::error::Supabase keep-alive failed after 3 attempts."
+          exit 1
+
+      - name: Record heartbeat
+        run: |
+          set -euo pipefail
+          mkdir -p status
+          {
+            echo "Last keep-alive: $(date -u +%FT%TZ)"
+            echo "Supabase project: nbtarosayexqgpxdwkvo"
+          } > status/last-keepalive.txt
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add status/last-keepalive.txt
+
+          if git diff --cached --quiet; then
+            echo "Heartbeat unchanged; nothing to commit."
+            exit 0
+          fi
+
+          git commit -m "chore: keep-alive $(date -u +%Y-%m-%d)"
+          for attempt in 1 2 3; do
+            if git pull --rebase --autostash origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              exit 0
+            fi
+            echo "Push attempt ${attempt} failed; retrying..."
+            sleep 10
+          done
+
+          echo "::error::Could not push keep-alive heartbeat."
+          exit 1
